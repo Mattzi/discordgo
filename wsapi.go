@@ -32,6 +32,15 @@ var ErrWSAlreadyOpen = errors.New("web socket already opened")
 // that doesn't exist
 var ErrWSNotFound = errors.New("no websocket connection exists")
 
+// ErrGatewayHandshakeInterrupted is returned by Open when Discord answers the
+// Identify/Resume with an Op 7 (Reconnect) or Op 9 (Invalid Session) instead of
+// READY/RESUMED. The caller (e.g. reconnect) should simply try again.
+var ErrGatewayHandshakeInterrupted = errors.New("gateway handshake interrupted by reconnect/invalid session")
+
+// gatewayHandshakeTimeout bounds how long Open waits for Hello and READY/RESUMED.
+// Without it a half-open connection blocks Open (and the session lock) forever.
+const gatewayHandshakeTimeout = 30 * time.Second
+
 // ErrWSShardBounds is thrown when you try to use a shard ID that is
 // more than the total shard count
 var ErrWSShardBounds = errors.New("ShardID must be less than ShardCount")
@@ -109,13 +118,18 @@ func (s *Session) Open() error {
 		}
 	}()
 
+	// Never wait forever for the handshake: Open holds the session lock.
+	if err = s.wsConn.SetReadDeadline(time.Now().Add(gatewayHandshakeTimeout)); err != nil {
+		return err
+	}
+
 	// The first response from Discord should be an Op 10 (Hello) Packet.
 	// When processed by onEvent the heartbeat goroutine will be started.
 	mt, m, err := s.wsConn.ReadMessage()
 	if err != nil {
 		return err
 	}
-	e, err := s.onEvent(mt, m)
+	e, err := s.handleEventDuringOpen(mt, m)
 	if err != nil {
 		return err
 	}
@@ -181,8 +195,11 @@ func (s *Session) Open() error {
 	if err != nil {
 		return err
 	}
-	e, err = s.onEvent(mt, m)
+	e, err = s.handleEventDuringOpen(mt, m)
 	if err != nil {
+		return err
+	}
+	if err = s.wsConn.SetReadDeadline(time.Time{}); err != nil {
 		return err
 	}
 	if e.Type != `READY` && e.Type != `RESUMED` {
@@ -564,6 +581,18 @@ func (s *Session) requestGuildMembers(data requestGuildMembersData) (err error) 
 // If you use the AddHandler() function to register a handler for the
 // "OnEvent" event then all events will be passed to that handler.
 func (s *Session) onEvent(messageType int, message []byte) (*Event, error) {
+	return s.processEvent(messageType, message, false)
+}
+
+// handleEventDuringOpen processes a gateway message while Open holds the
+// session lock. Op 7 and Op 9 must not call CloseWithCode/reconnect here,
+// because both need that lock and would deadlock forever; Open returns an
+// error instead and the caller retries.
+func (s *Session) handleEventDuringOpen(messageType int, message []byte) (*Event, error) {
+	return s.processEvent(messageType, message, true)
+}
+
+func (s *Session) processEvent(messageType int, message []byte, duringOpen bool) (*Event, error) {
 
 	var err error
 	var reader io.Reader
@@ -616,6 +645,10 @@ func (s *Session) onEvent(messageType int, message []byte) (*Event, error) {
 	// Reconnect
 	// Must immediately disconnect from gateway and reconnect to new gateway.
 	if e.Operation == 7 {
+		if duringOpen {
+			s.log(LogInformational, "got Op7 during handshake, aborting Open so it can be retried")
+			return e, ErrGatewayHandshakeInterrupted
+		}
 		s.log(LogInformational, "Closing and reconnecting in response to Op7")
 		s.CloseWithCode(websocket.CloseServiceRestart)
 		s.reconnect()
@@ -625,20 +658,33 @@ func (s *Session) onEvent(messageType int, message []byte) (*Event, error) {
 	// Invalid Session
 	// Must respond with a Identify packet.
 	if e.Operation == 9 {
-		s.log(LogInformational, "Closing and reconnecting in response to Op9")
-		s.CloseWithCode(websocket.CloseServiceRestart)
-
 		var resumable bool
 		if err := json.Unmarshal(e.RawData, &resumable); err != nil {
 			s.log(LogError, "error unmarshalling invalid session event, %s", err)
-			return e, err
 		}
+
+		if duringOpen {
+			// Open already holds the session lock, so the fields can be reset directly.
+			if !resumable {
+				s.log(LogInformational, "Gateway session is not resumable, discarding its information")
+				s.resumeGatewayURL = ""
+				s.sessionID = ""
+				atomic.StoreInt64(s.sequence, 0)
+			}
+			s.log(LogInformational, "got Op9 during handshake, aborting Open so it can be retried")
+			return e, ErrGatewayHandshakeInterrupted
+		}
+
+		s.log(LogInformational, "Closing and reconnecting in response to Op9")
+		s.CloseWithCode(websocket.CloseServiceRestart)
 
 		if !resumable {
 			s.log(LogInformational, "Gateway session is not resumable, discarding its information")
+			s.Lock()
 			s.resumeGatewayURL = ""
 			s.sessionID = ""
 			atomic.StoreInt64(s.sequence, 0)
+			s.Unlock()
 		}
 
 		s.reconnect()
